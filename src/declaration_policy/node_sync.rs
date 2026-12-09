@@ -107,14 +107,15 @@ pub(crate) async fn keep_node_on_policy(
     poll_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
     let mut last_error = None;
+    let mut changed = 0;
     loop {
         wait_after_new_tip().await;
         let policy = declaration_policy();
-        let mut changed = 0;
-        let leftovers_pending = !HELD.leftovers_released.load(Ordering::Relaxed);
-        if policy.changes_node() || !HELD.record.is_empty() || leftovers_pending {
-            changed = run_round(&rpc, &poll_lock, policy, &mut last_error).await;
-        }
+        changed = if round_needed(policy, &HELD, changed) {
+            run_round(&rpc, &poll_lock, policy, &mut last_error).await
+        } else {
+            0
+        };
         let pause = if changed > 0 {
             NEXT_ROUND_DELAY
         } else {
@@ -125,6 +126,14 @@ pub(crate) async fn keep_node_on_policy(
             _ = WAKE.notified() => {}
         }
     }
+}
+
+/// Whether the next round has work: a policy that changes the node, holds to check, the reset at
+/// start to finish, or a change in the last round. The round after a change also takes out a
+/// release that came after a block.
+fn round_needed(policy: DeclarationPolicy, holds: &Holds, last_changed: usize) -> bool {
+    let leftovers_pending = !holds.leftovers_released.load(Ordering::Relaxed);
+    policy.changes_node() || !holds.record.is_empty() || leftovers_pending || last_changed > 0
 }
 
 /// Runs one round in a task of its own, which keeps the poll lock to the end. A stop of the policy
@@ -229,6 +238,7 @@ async fn sync_round(
         reset = finish_startup_reset(rpc, &mut node, held, stores).await?;
         holds.leftovers_released.store(true, Ordering::Relaxed);
     }
+    reset += undo_late_releases(rpc, &mut node, held).await?;
     let prioritized = prioritized_txids(rpc, &node, held, stores).await?;
     let mut released = Vec::new();
     for (txid, carries) in held.snapshot() {
@@ -302,6 +312,27 @@ async fn finish_startup_reset(
     Ok(leftovers.len())
 }
 
+/// A block can take a held transaction out of the mempool just before its release reaches the
+/// node. The node then clears the hold first, and the release leaves +21,000,000 BTC on a confirmed
+/// transaction. This takes these fee deltas out. Returns how many fee deltas it changed.
+async fn undo_late_releases(
+    rpc: &BitcoindRpc,
+    node: &mut HashMap<Txid, PrioTx>,
+    held: &TransactionStore<Carries>,
+) -> Result<usize, BitcoindRpcError> {
+    let late: Vec<(Txid, i64)> = node
+        .values()
+        .filter(|tx| !tx.in_mempool && tx.fee_delta == -hold_back_fee_delta())
+        .filter(|tx| held.get(&tx.txid).is_none())
+        .map(|tx| (tx.txid, hold_back_fee_delta()))
+        .collect();
+    apply(rpc, &late).await?;
+    for (txid, _) in &late {
+        node.remove(txid);
+    }
+    Ok(late.len())
+}
+
 /// The sum of the fee deltas that the other sources applied to a transaction in this run.
 fn parts_of_sources(stores: &[&TransactionStore<i64>], txid: &Txid) -> i64 {
     let parts = stores.iter().filter_map(|store| store.get(txid));
@@ -326,7 +357,7 @@ async fn breaking_policy(
 }
 
 /// The transactions that a policy never holds back:
-/// - the ones in the stores of the other sources;
+/// - the ones with a positive part in the stores of the other sources;
 /// - the ones with a node fee delta above the part of this client, as from `bitcoin-cli`;
 /// - the unconfirmed parents of these. The node puts a transaction in a block only with its
 ///   parents, so a hold on a parent also keeps the child out.
@@ -346,7 +377,9 @@ async fn prioritized_txids(
         .map(|(txid, _)| *txid);
     let mut prioritized: HashSet<Txid> = stores
         .iter()
-        .flat_map(|store| store.snapshot_txids())
+        .flat_map(|store| store.snapshot())
+        .filter(|(_, part)| *part > 0)
+        .map(|(txid, _)| txid)
         .chain(boosted_in_node)
         .collect();
     let in_mempool: Vec<Txid> = prioritized
@@ -433,7 +466,13 @@ mod tests {
             let result = match request["method"].as_str() {
                 Some("getprioritisedtransactions") => json!(fee_deltas
                     .iter()
-                    .map(|(txid, delta)| (txid, json!({ "fee_delta": delta, "in_mempool": true })))
+                    .map(|(txid, delta)| {
+                        let in_mempool = self.mempool.contains_key(txid);
+                        (
+                            txid,
+                            json!({ "fee_delta": delta, "in_mempool": in_mempool }),
+                        )
+                    })
                     .collect::<HashMap<_, _>>()),
                 Some("prioritisetransaction") => {
                     let txid: Txid = params[0].as_str().unwrap().parse().unwrap();
@@ -513,6 +552,18 @@ mod tests {
         (rpc, server, mempool_loaded)
     }
 
+    // With Highest fees and no holds, a round runs only after a change, to take out a release that
+    // came after a block.
+    #[test]
+    fn a_round_runs_after_every_change() {
+        let holds = Holds::new();
+        holds.leftovers_released.store(true, Ordering::Relaxed);
+        let highest_fees = DeclarationPolicy::HighestFees;
+        assert!(round_needed(highest_fees, &holds, 1));
+        assert!(!round_needed(highest_fees, &holds, 0));
+        assert!(round_needed(DeclarationPolicy::NoData, &holds, 0));
+    }
+
     // One node and one record for the whole sequence, so each step starts from the last.
     #[tokio::test]
     async fn rounds_follow_the_policy_and_never_keep_prioritised_transactions() {
@@ -558,8 +609,8 @@ mod tests {
         server.abort();
     }
 
-    // A user can block a transaction by hand, and bitcoin-cli can set any fee delta. The policy
-    // changes none of them, and it does not add a hold to them.
+    // bitcoin-cli can set any fee delta, also a block. The policy changes none of them, and it does
+    // not add a hold to them.
     #[tokio::test]
     async fn fee_deltas_of_others_stay_untouched() {
         let (blocked, boosted, lowered) = (tx(6), tx(7), with_inscription(20));
@@ -572,16 +623,14 @@ mod tests {
         ]);
         let fee_deltas = Arc::new(Mutex::new(others.clone()));
         let (rpc, server, _) = spawn_node(vec![blocked, boosted, lowered], &fee_deltas).await;
-        let (held, manual) = (Holds::new(), TransactionStore::new());
-        manual.record(blocked_txid, hold_back_fee_delta());
+        let held = Holds::new();
         // The release of crash leftovers at start is done; these fee deltas come later.
         held.leftovers_released.store(true, Ordering::Relaxed);
 
         for policy in [DeclarationPolicy::NoData, DeclarationPolicy::HighestFees] {
-            sync_round(&rpc, policy, &held, &[&manual]).await.unwrap();
+            sync_round(&rpc, policy, &held, &[]).await.unwrap();
             assert_eq!(*fee_deltas.lock().unwrap(), others, "{policy:?}");
         }
-        assert_eq!(manual.get(&blocked_txid), Some(hold_back_fee_delta()));
         server.abort();
     }
 
@@ -671,6 +720,45 @@ mod tests {
         sync_round(&rpc, policy, &holds, &[&manual]).await.unwrap();
         assert_eq!(fee_deltas.lock().unwrap().get(&txid), Some(&7_000));
         assert!(holds.record.is_empty());
+        server.abort();
+    }
+
+    // A block can take a held transaction out just before its release reaches bitcoind. bitcoind
+    // then clears the hold first, and the release leaves +21,000,000 BTC on a confirmed
+    // transaction. The next round takes it out.
+    #[tokio::test]
+    async fn a_release_that_came_after_a_block_is_undone() {
+        let txid = tx(22).compute_txid();
+        let late_release = -hold_back_fee_delta();
+        let fee_deltas = Arc::new(Mutex::new(HashMap::from([(txid, late_release)])));
+        let (rpc, server, _) = spawn_node(vec![], &fee_deltas).await;
+        let holds = Holds::new();
+        holds.leftovers_released.store(true, Ordering::Relaxed);
+
+        let policy = DeclarationPolicy::HighestFees;
+        let changed = sync_round(&rpc, policy, &holds, &[]).await.unwrap();
+        assert_eq!((changed, fee_deltas.lock().unwrap().get(&txid)), (1, None));
+        server.abort();
+    }
+
+    // A user can lower a held transaction through the API. That is not a prioritisation, so the
+    // hold stays.
+    #[tokio::test]
+    async fn a_negative_part_of_another_source_keeps_the_hold() {
+        let inscription = with_inscription(23);
+        let txid = inscription.compute_txid();
+        let lowered_hold = hold_back_fee_delta() - 1_000;
+        let fee_deltas = Arc::new(Mutex::new(HashMap::from([(txid, lowered_hold)])));
+        let (rpc, server, _) = spawn_node(vec![inscription], &fee_deltas).await;
+        let (holds, manual) = (Holds::new(), TransactionStore::new());
+        holds.record.record(txid, Carries::Inscription);
+        holds.leftovers_released.store(true, Ordering::Relaxed);
+        manual.record(txid, -1_000);
+
+        let policy = DeclarationPolicy::NoInscriptions;
+        sync_round(&rpc, policy, &holds, &[&manual]).await.unwrap();
+        assert_eq!(fee_deltas.lock().unwrap().get(&txid), Some(&lowered_hold));
+        assert!(holds.record.get(&txid).is_some());
         server.abort();
     }
 

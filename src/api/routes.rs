@@ -915,9 +915,12 @@ async fn prioritization_checks_the_range_of_the_total_fee_delta() {
     use axum::response::IntoResponse;
     use axum::{routing::post, Json, Router};
     use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     async fn mock_bitcoind(Json(_body): Json<Value>) -> Json<Value> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
         Json(json!({ "result": true, "error": null, "id": "dmnd-client" }))
     }
 
@@ -974,6 +977,11 @@ async fn prioritization_checks_the_range_of_the_total_fee_delta() {
             Some(stored)
         );
     }
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        0,
+        "bitcoind must not see a refused request"
+    );
     crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS.remove(&txid);
     server.abort();
 }

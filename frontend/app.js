@@ -53,7 +53,7 @@ const TEMPLATE_SORTS = [
 
 // A rule that leaves out transactions lowers the fees.
 const POLICY_TIMING_NOTE =
-  "All rules except 'Highest Fees' can only apply to templates for the next block. Highest Fees applies immediately.";
+  "All rules except 'Highest fees' can only apply to templates for the next block. Highest fees usually applies in the same block.";
 
 // In-memory only, since the page opened.
 const LOG_LIMIT = 100;
@@ -465,7 +465,7 @@ function renderOverview() {
   </section>
   <section class="card rule-card">
     <div class="validation-title">${icon("sliders", 17)} Template rule</div>
-    <p class="auto-declare-pick" title="${escapeHtml(POLICY_TIMING_NOTE)}"><strong>Auto declare is on:</strong> the client declares every new template for you. A rule other than Highest fees shows in the templates from the next block.</p>
+    <p class="auto-declare-pick" title="${escapeHtml(POLICY_TIMING_NOTE)}"><strong>Auto declare is on:</strong> the client declares every new template for you. A rule other than Highest fees starts at the next block. The first template of a block may not follow the rule.</p>
     <!-- Patched in place, so that polling does not undo a click. -->
     <form id="auto-declare-form" class="auto-declare" aria-label="Auto declare rule">
       ${POLICIES.map(

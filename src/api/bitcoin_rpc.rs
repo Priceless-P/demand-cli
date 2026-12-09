@@ -172,12 +172,14 @@ impl BitcoindRpc {
         Ok(())
     }
 
-    /// Applies many fee delta adjustments in JSON-RPC batches. Fails at the first batch in which
-    /// bitcoind refuses a call; the other calls of that batch and the earlier batches stay applied.
+    /// Applies many fee delta adjustments in JSON-RPC batches. bitcoind applies each call that it
+    /// does not refuse, so a refused call stops no batch, and the error names the first refused
+    /// call. A transport error stops at once.
     pub(crate) async fn prioritise_transactions(
         &self,
         adjustments: &[(Txid, i64)],
     ) -> Result<(), BitcoindRpcError> {
+        let mut first_refusal = None;
         for batch in adjustments.chunks(RPC_BATCH_SIZE) {
             let params: Vec<Value> = batch
                 .iter()
@@ -195,14 +197,14 @@ impl BitcoindRpc {
             let refused = batch.iter().zip(&responses).find(|(_, response)| {
                 response.error.is_some() || response.result != Some(json!(true))
             });
-            if let Some(((txid, fee_delta), response)) = refused {
-                return Err(BitcoindRpcError::Prioritize(format!(
+            if let (None, Some(((txid, fee_delta), response))) = (&first_refusal, refused) {
+                first_refusal = Some(BitcoindRpcError::Prioritize(format!(
                     "bitcoind refused prioritisetransaction {txid} {fee_delta}: {}",
                     json!({ "result": response.result, "error": response.error })
                 )));
             }
         }
-        Ok(())
+        first_refusal.map_or(Ok(()), Err)
     }
 
     /// The unconfirmed ancestors of the transactions: the mempool transactions that they spend,
@@ -471,7 +473,7 @@ pub(crate) fn reset_adjustments(fee_deltas: &[(Txid, i64)]) -> Vec<(Txid, i64)> 
 
 #[cfg(test)]
 mod tests {
-    use super::{is_already_in_mempool_error, transaction_from_hex, BitcoindRpc};
+    use super::{is_already_in_mempool_error, transaction_from_hex, BitcoindRpc, RPC_BATCH_SIZE};
     use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
     use serde_json::json;
     use serde_json::Value;
@@ -738,8 +740,11 @@ mod tests {
     #[tokio::test]
     async fn a_refused_batch_call_names_the_transaction_and_the_reason() {
         use bitcoin::{hashes::Hash, Txid};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
         async fn mock_bitcoind(Json(calls): Json<Vec<Value>>) -> Json<Value> {
+            CALLS.fetch_add(calls.len(), Ordering::Relaxed);
             let answer = |call: &Value| match call["params"][2].as_i64() {
                 Some(1) => json!({ "result": true, "error": null, "id": call["id"] }),
                 _ => json!({
@@ -768,13 +773,17 @@ mod tests {
             "password".to_string(),
         );
 
+        // bitcoind applies the other calls, so a refusal in the first batch stops no other batch.
+        let mut adjustments = vec![(refused, 2)];
+        adjustments.extend(std::iter::repeat_n((applied, 1), RPC_BATCH_SIZE));
         let error = rpc
-            .prioritise_transactions(&[(applied, 1), (refused, 2)])
+            .prioritise_transactions(&adjustments)
             .await
             .expect_err("bitcoind refused a call")
             .to_string();
         assert!(error.contains(&refused.to_string()), "{error}");
         assert!(error.contains("fee delta out of range"), "{error}");
+        assert_eq!(CALLS.load(Ordering::Relaxed), RPC_BATCH_SIZE + 1);
 
         server.abort();
     }

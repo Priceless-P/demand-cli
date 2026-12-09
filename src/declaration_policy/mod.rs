@@ -3,7 +3,8 @@
 //! sv2-tp builds every template from the node's mempool, and the client cannot edit a template.
 //! So a policy holds a transaction back with `prioritisetransaction` and a very large negative fee
 //! delta. Only this node sees the fee delta, and no funds move. In the same block, sv2-tp sends a
-//! new template only when the real fees go up, so a policy shows from the next block.
+//! new template only when the real fees go up, so a policy shows from the next block. A policy
+//! checks only the node's next block, so the first template of a block can still break it.
 
 mod node_sync;
 
@@ -121,8 +122,8 @@ fn hold_back_fee_delta() -> i64 {
     -SignedAmount::MAX_MONEY.to_sat()
 }
 
-/// Whether a node fee delta contains a hold. Other fee deltas stay below half of a hold, so they
-/// cannot hide it.
+/// Whether a node fee delta contains a hold. The API keeps manual fee deltas below half of a hold,
+/// so they cannot hide it. A larger fee delta from `bitcoin-cli` can hide it.
 fn contains_hold(fee_delta: i64) -> bool {
     fee_delta <= hold_back_fee_delta() / 2
 }

@@ -670,6 +670,7 @@ mod tests {
     struct ResetFeeDeltasServerState {
         fee_deltas: Arc<Mutex<HashMap<Txid, i64>>>,
         requests: UnboundedSender<Value>,
+        mempool_loaded: bool,
     }
 
     async fn reset_fee_deltas_bitcoind(
@@ -761,7 +762,7 @@ mod tests {
             Some("getmempoolinfo") => (
                 StatusCode::OK,
                 json!({
-                    "result": { "loaded": true },
+                    "result": { "loaded": state.mempool_loaded },
                     "error": null,
                     "id": "dmnd-client"
                 }),
@@ -780,10 +781,16 @@ mod tests {
         }
     }
 
-    // The reset at start saw every fee delta of a loaded node, so no fee delta of an earlier run
-    // is left, and the policy task has no reset to finish.
+    // The reset at start sees every fee delta only on a node that has loaded mempool.dat. On a node
+    // that still loads it, the policy task must finish the reset later.
     #[tokio::test]
-    async fn startup_reset_of_a_loaded_node_leaves_no_holds_to_release() {
+    async fn startup_reset_is_done_only_on_a_loaded_node() {
+        for mempool_loaded in [false, true] {
+            startup_reset_on_a_node(mempool_loaded).await;
+        }
+    }
+
+    async fn startup_reset_on_a_node(mempool_loaded: bool) {
         let _held = crate::declaration_policy::clear_for_tests().await;
         let (requests, _received_requests) = unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -795,6 +802,7 @@ mod tests {
             .with_state(ResetFeeDeltasServerState {
                 fee_deltas: Arc::new(Mutex::new(HashMap::new())),
                 requests,
+                mempool_loaded,
             });
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -810,7 +818,10 @@ mod tests {
         reset_node_fee_deltas(&rpc)
             .await
             .expect("fee deltas should be reset");
-        assert!(!crate::declaration_policy::leftovers_pending());
+        assert_eq!(
+            crate::declaration_policy::leftovers_pending(),
+            !mempool_loaded
+        );
 
         server.abort();
     }
@@ -842,6 +853,7 @@ mod tests {
             .with_state(ResetFeeDeltasServerState {
                 fee_deltas: Arc::clone(&fee_deltas),
                 requests,
+                mempool_loaded: true,
             });
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
